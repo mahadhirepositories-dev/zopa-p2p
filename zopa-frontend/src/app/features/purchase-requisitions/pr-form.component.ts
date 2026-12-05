@@ -189,9 +189,6 @@ import { Product } from '../../core/models';
                 Upload BOQ
               </button>
               <input #boqInput type="file" hidden accept=".xlsx,.xls,.csv" (change)="uploadBoq($event)" />
-              <button type="button" mat-stroked-button (click)="addItem()" style="margin-left:8px;">
-                <mat-icon>add</mat-icon> Add Item
-              </button>
             </mat-card-header>
             <mat-card-content>
 
@@ -242,6 +239,12 @@ import { Product } from '../../core/models';
                     </button>
                   </div>
                 }
+              </div>
+
+              <div style="display:flex;justify-content:flex-start;padding:12px 0 4px;">
+                <button type="button" mat-stroked-button color="primary" (click)="addItem()">
+                  <mat-icon>add</mat-icon> Add Item
+                </button>
               </div>
 
               <!-- Totals -->

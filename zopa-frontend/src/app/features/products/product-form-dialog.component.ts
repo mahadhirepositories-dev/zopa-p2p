@@ -27,13 +27,26 @@ interface FlatCat { id: number; name: string; parent_id: number | null; }
       <form [formGroup]="form" class="dialog-form">
         <div class="row-2">
           <mat-form-field appearance="outline">
-            <mat-label>Product Code</mat-label>
-            <input matInput formControlName="code" placeholder="Leave blank for auto-code" />
+            <mat-label>Global Product Code</mat-label>
+            <input matInput formControlName="code" [placeholder]="nextCode() ? 'Auto: ' + nextCode() : 'Auto-generated if blank'" />
+            @if (!data && nextCode()) {
+              <mat-hint>Next sequence: {{ nextCode() }} (auto-assigned if left blank)</mat-hint>
+            } @else {
+              <mat-hint>Auto-generated if left blank</mat-hint>
+            }
           </mat-form-field>
+          <mat-form-field appearance="outline">
+            <mat-label>Client Product Code</mat-label>
+            <input matInput formControlName="entity_code" placeholder="Client / entity item code" />
+          </mat-form-field>
+        </div>
+
+        <div class="row-2">
           <mat-form-field appearance="outline">
             <mat-label>HSN Code</mat-label>
             <input matInput formControlName="hsn_code" />
           </mat-form-field>
+          <div></div>
         </div>
 
         <mat-form-field appearance="outline" class="full-width">
@@ -159,6 +172,7 @@ export class ProductFormDialogComponent implements OnInit {
   data: Product | null = inject(MAT_DIALOG_DATA);
 
   saving = signal(false);
+  nextCode = signal('');
   units = ['Nos', 'Kg', 'Ltr', 'Mtr', 'Box', 'Set', 'Pair', 'Sq.Ft', 'Hours', 'Other'];
   gstRates = [0, 5, 12, 18, 28];
 
@@ -168,6 +182,7 @@ export class ProductFormDialogComponent implements OnInit {
 
   form = this.fb.group({
     code:            [this.data?.code ?? ''],
+    entity_code:     [this.data?.entity_code ?? ''],
     name:            [this.data?.name ?? '', Validators.required],
     description:     [this.data?.description ?? ''],
     unit:            [this.data?.unit ?? 'Nos', Validators.required],
@@ -198,6 +213,20 @@ export class ProductFormDialogComponent implements OnInit {
       this.form.patchValue({
         unit: 'Other',
         custom_unit: this.data.unit
+      });
+    }
+
+    if (!this.data) {
+      this.http.get<{ next_code: string }>(`${environment.apiUrl}/products/next-code`).subscribe({
+        next: res => {
+          if (res?.next_code) {
+            this.nextCode.set(res.next_code);
+            if (!this.form.controls.code.value) {
+              this.form.controls.code.setValue(res.next_code);
+            }
+          }
+        },
+        error: () => {},
       });
     }
 

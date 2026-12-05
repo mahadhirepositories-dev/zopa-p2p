@@ -111,7 +111,11 @@ import { SearchFieldComponent } from '../../shared/components/search-field.compo
                     </div>
                     <div>
                       <div class="name-primary">{{ p.name }}</div>
-                      @if (p.code) { <div class="name-sub font-mono">{{ p.code }}</div> }
+                      @if (p.code || p.entity_code) {
+                        <div class="name-sub font-mono">
+                          {{ p.code || '—' }}@if (p.entity_code) { · Client: {{ p.entity_code }} }
+                        </div>
+                      }
                     </div>
                   </div>
                 </td>
@@ -251,7 +255,7 @@ export class ProductListComponent implements OnInit {
     const q = this.search().toLowerCase();
     const sf = this.statusFilter();
     return this.products().filter(p => {
-      const matchSearch = !q || p.name.toLowerCase().includes(q) || (p.code ?? '').toLowerCase().includes(q) || (p.hsn_code ?? '').includes(q);
+      const matchSearch = !q || p.name.toLowerCase().includes(q) || (p.code ?? '').toLowerCase().includes(q) || (p.entity_code ?? '').toLowerCase().includes(q) || (p.hsn_code ?? '').includes(q);
       const matchStatus = !sf || (sf === 'active' ? p.is_active : !p.is_active);
       return matchSearch && matchStatus;
     });

@@ -19,10 +19,10 @@ class ProductTemplateExport implements WithMultipleSheets
         return [
             new SimpleSheet(
                 'Products',
-                ['Name', 'Description', 'Category', 'Subcategory', 'Unit', 'Net Rate', 'GST Rate', 'HSN Code', 'Warranty Months', 'Product Code'],
+                ['Name', 'Description', 'Category', 'Subcategory', 'Unit', 'Net Rate', 'GST Rate', 'HSN Code', 'Warranty Months', 'Product Code', 'Client Product Code'],
                 [
-                    ['Dell Latitude 5440', '14-inch business laptop', 'IT Equipment', 'Laptops', 'Nos', 55000, 18, '8471', 12, 'PRD-001'],
-                    ['A4 Paper Ream', '500 sheets, 75 GSM', 'Office Supplies', '', 'Ream', 280, 12, '4802', 0, ''],
+                    ['Dell Latitude 5440', '14-inch business laptop', 'IT Equipment', 'Laptops', 'Nos', 55000, 18, '8471', 12, 'PRD-001', 'CLI-LAP-01'],
+                    ['A4 Paper Ream', '500 sheets, 75 GSM', 'Office Supplies', '', 'Ream', 280, 12, '4802', 0, '', ''],
                 ],
             ),
             new SimpleSheet(

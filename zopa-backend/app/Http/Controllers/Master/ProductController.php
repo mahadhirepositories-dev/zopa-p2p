@@ -19,9 +19,74 @@ class ProductController extends Controller
     public function index(): JsonResponse
     {
         $tenant = app('currentTenant');
-        return response()->json(
-            Product::where('tenant_id', $tenant->id)->with('category', 'subcategory')->get()
-        );
+        $products = Product::where('tenant_id', $tenant->id)
+            ->with('category', 'subcategory')
+            ->get()
+            ->sortBy(fn ($p) => (string) ($p->code ?? ''), SORT_NATURAL | SORT_FLAG_CASE)
+            ->values();
+        return response()->json($products);
+    }
+
+    /**
+     * Resolve the next sequential product code by continuing the existing
+     * prefix + serial sequence (or tenant's configured prefix/series).
+     */
+    public static function resolveNextCode(\App\Models\Tenant $tenant, array $extraTakenCodes = []): array
+    {
+        $existingCodes = Product::where('tenant_id', $tenant->id)
+            ->whereNotNull('code')
+            ->pluck('code')
+            ->map(fn ($c) => trim((string) $c))
+            ->filter(fn ($c) => $c !== '')
+            ->values()
+            ->all();
+
+        $allTaken = array_merge($existingCodes, $extraTakenCodes);
+        $takenLower = array_flip(array_map('mb_strtolower', $allTaken));
+
+        $prefix = trim((string) ($tenant->product_prefix ?? ''));
+        if ($prefix === '') {
+            // Infer existing prefix from the most recent numeric-suffixed product code
+            for ($i = count($existingCodes) - 1; $i >= 0; $i--) {
+                if (preg_match('/^([A-Za-z][A-Za-z\-_]*)(\d+)$/', $existingCodes[$i], $m)) {
+                    $prefix = $m[1];
+                    break;
+                }
+            }
+            if ($prefix === '') {
+                $prefix = 'PRD-';
+            }
+        }
+
+        $maxNum = 0;
+        $padLen = ($prefix === 'PRD-') ? 4 : 2;
+        $regex = '/^' . preg_quote($prefix, '/') . '(\d+)$/i';
+        foreach ($allTaken as $c) {
+            if (preg_match($regex, $c, $m)) {
+                $num = (int) $m[1];
+                if ($num > $maxNum) {
+                    $maxNum = $num;
+                }
+                if (strlen($m[1]) > $padLen) {
+                    $padLen = strlen($m[1]);
+                }
+            }
+        }
+
+        $series = $maxNum > 0 ? ($maxNum + 1) : max(1, (int) ($tenant->product_series ?? 1));
+        do {
+            $candidate = $prefix . str_pad((string) $series, $padLen, '0', STR_PAD_LEFT);
+            $series++;
+        } while (isset($takenLower[mb_strtolower($candidate)]));
+
+        return ['code' => $candidate, 'next_series' => $series];
+    }
+
+    public function nextCode(): JsonResponse
+    {
+        $this->requirePermission('products', 'view');
+        $resolved = self::resolveNextCode(app('currentTenant'));
+        return response()->json(['next_code' => $resolved['code']]);
     }
 
     public function export(Request $request)
@@ -31,19 +96,23 @@ class ProductController extends Controller
         
         $query = Product::where('tenant_id', $tenant->id)->with('category', 'subcategory');
 
-        $data = $query->latest()->get()->map(fn($p) => [
-            'Code' => $p->code,
-            'Name' => $p->name,
-            'Category' => optional($p->category)->name,
-            'Subcategory' => optional($p->subcategory)->name,
-            'Unit' => $p->unit,
-            'Net Rate' => $p->net_rate,
-            'GST Rate' => $p->gst_rate,
-            'Status' => $p->is_active ? 'Active' : 'Inactive',
-        ]);
+        $data = $query->get()
+            ->sortBy(fn ($p) => (string) ($p->code ?? ''), SORT_NATURAL | SORT_FLAG_CASE)
+            ->values()
+            ->map(fn($p) => [
+                'Global Product Code' => $p->code,
+                'Client Product Code' => $p->entity_code,
+                'Name' => $p->name,
+                'Category' => optional($p->category)->name,
+                'Subcategory' => optional($p->subcategory)->name,
+                'Unit' => $p->unit,
+                'Net Rate' => $p->net_rate,
+                'GST Rate' => $p->gst_rate,
+                'Status' => $p->is_active ? 'Active' : 'Inactive',
+            ]);
 
         return \Maatwebsite\Excel\Facades\Excel::download(
-            new \App\Exports\GenericExport($data, ['Code', 'Name', 'Category', 'Subcategory', 'Unit', 'Net Rate', 'GST Rate', 'Status']),
+            new \App\Exports\GenericExport($data, ['Global Product Code', 'Client Product Code', 'Name', 'Category', 'Subcategory', 'Unit', 'Net Rate', 'GST Rate', 'Status']),
             'products.xlsx'
         );
     }
@@ -54,6 +123,8 @@ class ProductController extends Controller
 
         $request->validate([
             'name'           => 'required|string|max:255',
+            'code'           => 'nullable|string|max:100',
+            'entity_code'    => 'nullable|string|max:100',
             'unit'           => 'required|string|max:30',
             'net_rate'       => 'required|numeric|min:0',
             'gst_rate'       => 'required|numeric|min:0|max:100',
@@ -77,17 +148,13 @@ class ProductController extends Controller
                 ], 422);
             }
         } else {
-            // Use tenant's product_prefix if set, otherwise fallback to 'PRD-'
-            $prefix = !empty($tenant->product_prefix) ? $tenant->product_prefix : 'PRD-';
-            $series = $tenant->product_series ?? 1;
-            do {
-                $code = $prefix . str_pad($series++, 4, '0', STR_PAD_LEFT);
-            } while (Product::where('tenant_id', $tenant->id)->where('code', $code)->exists());
-            // Persist the incremented series back to tenant
-            $tenant->increment('product_series', $series - ($tenant->product_series ?? 1));
+            $resolved = self::resolveNextCode($tenant);
+            $code = $resolved['code'];
+            $tenant->update(['product_series' => $resolved['next_series']]);
         }
 
         $data = $request->only('name', 'description', 'unit', 'net_rate', 'gst_rate', 'hsn_code', 'warranty_months', 'mrp', 'sale_price');
+        $data['entity_code']    = trim((string) ($request->entity_code ?? '')) ?: null;
         $data['category_id']    = $request->filled('category_id') ? (int) $request->category_id : null;
         $data['subcategory_id'] = $request->filled('subcategory_id') ? (int) $request->subcategory_id : null;
         $data['code']           = $code;
@@ -112,6 +179,7 @@ class ProductController extends Controller
 
         $request->validate([
             'name'           => 'sometimes|required|string|max:255',
+            'entity_code'    => 'nullable|string|max:100',
             'unit'           => 'sometimes|required|string|max:30',
             'net_rate'       => 'sometimes|required|numeric|min:0',
             'gst_rate'       => 'sometimes|required|numeric|min:0|max:100',
@@ -141,6 +209,9 @@ class ProductController extends Controller
         }
 
         $data = $request->except(['tenant_id', 'code']);
+        if ($request->has('entity_code')) {
+            $data['entity_code'] = trim((string) $request->entity_code) ?: null;
+        }
         if ($request->has('category_id')) {
             $data['category_id'] = $request->filled('category_id') ? (int) $request->category_id : null;
         }

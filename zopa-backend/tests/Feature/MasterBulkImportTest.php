@@ -50,7 +50,7 @@ class MasterBulkImportTest extends TestCase
         $import = new ProductsImport($this->acme->id);
         $import->collection(collect([
             ['name' => 'Laptop', 'description' => 'Dell', 'category' => 'IT Equipment', 'subcategory' => '',
-             'unit' => 'Nos', 'net_rate' => 50000, 'gst_rate' => 18, 'hsn_code' => '8471', 'warranty_months' => 24, 'product_code' => 'P1'],
+             'unit' => 'Nos', 'net_rate' => 50000, 'gst_rate' => 18, 'hsn_code' => '8471', 'warranty_months' => 24, 'product_code' => 'P1', 'client_product_code' => 'CLI-P1'],
             ['name' => 'Bad Row', 'unit' => '', 'net_rate' => 'abc', 'gst_rate' => 18, 'category' => 'Nonexistent'],
             ['name' => ''], // blank → skipped silently
         ]));
@@ -61,8 +61,35 @@ class MasterBulkImportTest extends TestCase
 
         $p = Product::where('tenant_id', $this->acme->id)->where('name', 'Laptop')->first();
         $this->assertNotNull($p);
+        $this->assertEquals('CLI-P1', $p->entity_code);
         $this->assertEquals($this->cat->id, $p->category_id);
         $this->assertEquals(24, $p->warranty_months);
+    }
+
+    public function test_product_auto_increment_continues_existing_prefix_and_saves_entity_code(): void
+    {
+        Product::where('tenant_id', $this->acme->id)->delete();
+        Product::create(['tenant_id' => $this->acme->id, 'code' => 'TH01', 'name' => 'Item 1', 'unit' => 'Nos', 'net_rate' => 10, 'gst_rate' => 18]);
+        Product::create(['tenant_id' => $this->acme->id, 'code' => 'TH03', 'name' => 'Item 3', 'unit' => 'Nos', 'net_rate' => 20, 'gst_rate' => 18]);
+
+        $admin = \App\Models\User::where('email', 'cadmin@acmetest.com')->firstOrFail();
+        \Laravel\Sanctum\Sanctum::actingAs($admin);
+
+        $this->withHeader('X-Tenant-ID', (string) $this->acme->id)
+            ->getJson('/api/products/next-code')
+            ->assertOk()
+            ->assertJsonPath('next_code', 'TH04');
+
+        $res = $this->withHeader('X-Tenant-ID', (string) $this->acme->id)
+            ->postJson('/api/products', [
+                'name' => 'Item 4',
+                'entity_code' => 'CL-TH-04',
+                'unit' => 'Nos',
+                'net_rate' => 30,
+                'gst_rate' => 18,
+            ])->assertStatus(201);
+
+        $res->assertJsonPath('code', 'TH04')->assertJsonPath('entity_code', 'CL-TH-04');
     }
 
     public function test_vendors_import_resolves_category_and_validates_enums(): void

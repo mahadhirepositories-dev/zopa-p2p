@@ -303,14 +303,11 @@ import { RichTextEditorComponent } from '../../shared/components/rich-text-edito
             <mat-icon>download</mat-icon> BOQ Template
           </button>
           <button mat-stroked-button type="button" [disabled]="boqUploading()" (click)="boqInput.click()"
-                  matTooltip="Bulk upload line items from a filled-in BOQ template" style="margin-right:8px;">
+                  matTooltip="Bulk upload line items from a filled-in BOQ template">
             @if (boqUploading()) { <mat-spinner diameter="18" /> } @else { <mat-icon>upload_file</mat-icon> }
             Upload BOQ
           </button>
           <input #boqInput type="file" hidden accept=".xlsx,.xls,.csv" (change)="uploadBoq($event)" />
-          <button mat-raised-button color="primary" (click)="addItem()">
-            <mat-icon>add</mat-icon> Add Item
-          </button>
         </mat-card-header>
         <mat-card-content style="padding-top:16px;overflow-x:auto;">
 
@@ -318,6 +315,9 @@ import { RichTextEditorComponent } from '../../shared/components/rich-text-edito
             <div class="empty-items">
               <mat-icon>add_shopping_cart</mat-icon>
               <p>No items yet. Click "Add Item" to begin.</p>
+              <button mat-raised-button color="primary" type="button" (click)="addItem()" style="margin-top:8px;">
+                <mat-icon>add</mat-icon> Add Item
+              </button>
             </div>
           } @else {
             <!-- Top Pagination & Filter Toolbar -->
@@ -523,6 +523,12 @@ import { RichTextEditorComponent } from '../../shared/components/rich-text-edito
                 </div>
               </div>
             }
+
+            <div style="display:flex;justify-content:flex-start;padding-top:8px;">
+              <button mat-raised-button color="primary" type="button" (click)="addItem()">
+                <mat-icon>add</mat-icon> Add Item
+              </button>
+            </div>
 
             <!-- Bottom Pagination Controls for convenience on large lists -->
             @if (totalPages() > 1) {
@@ -1135,6 +1141,8 @@ export class PoFormComponent implements OnInit {
           if (prIds.length) {
             this.loadMultiplePrs(prIds);
           }
+        } else if (!id && this.items.length === 0) {
+          this.addItem();
         }
       },
       error: () => this.notify.error('Could not load required master data.')

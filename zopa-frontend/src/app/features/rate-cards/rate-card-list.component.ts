@@ -10,6 +10,8 @@ import { MatDialogModule, MatDialog } from '@angular/material/dialog';
 import { MatCardModule } from '@angular/material/card';
 import { environment } from '../../../environments/environment';
 import { NotificationService } from '../../core/services/notification.service';
+import { BulkImportService } from '../../core/services/bulk-import.service';
+import { ExportService } from '../../core/services/export.service';
 import { AuthService } from '../../core/auth/auth.service';
 import { SearchFieldComponent } from '../../shared/components/search-field.component';
 import { RateCardFormDialogComponent } from './rate-card-form-dialog.component';
@@ -24,8 +26,8 @@ export interface RateCard {
   net_rate: string | number;
   lead_time_days: number | null;
   updated_at: string;
-  vendor?: { id: number; name: string; global_vendor_code?: string };
-  product?: { id: number; name: string; code?: string; unit?: string; net_rate?: string | number; gst_rate?: string | number };
+  vendor?: { id: number; name: string; global_vendor_code?: string; entity_code?: string | null };
+  product?: { id: number; name: string; code?: string; entity_code?: string | null; unit?: string; net_rate?: string | number; gst_rate?: string | number };
   updater?: { id: number; name: string } | null;
 }
 
@@ -71,13 +73,38 @@ const TERM_LABELS: Record<string, string> = {
             <app-search-field class="search-field" [value]="search()" (valueChange)="search.set($event)"
                               placeholder="Search vendor or product…" />
           }
+          <button mat-stroked-button (click)="exportData()">
+            <mat-icon>download</mat-icon> Export
+          </button>
+          @if (auth.canDo('rate_cards','create') || auth.canDo('rate_cards','edit')) {
+            <button mat-stroked-button (click)="downloadTemplate()" matTooltip="Download the Excel import template">
+              <mat-icon>download</mat-icon> Template
+            </button>
+            <button mat-stroked-button [disabled]="uploading()" (click)="fileInput.click()"
+                    matTooltip="Bulk upload or revise rate cards from Excel">
+              @if (uploading()) { <mat-spinner diameter="18" /> } @else { <mat-icon>upload_file</mat-icon> }
+              Bulk Upload
+            </button>
+            <input #fileInput type="file" hidden accept=".xlsx,.xls,.csv" (change)="onFileSelected($event)" />
+          }
           @if (auth.canDo('rate_cards','create')) {
             <button mat-raised-button color="primary" class="cta-btn" (click)="openForm()">
-              <mat-icon>add</mat-icon> New Rate Card
+              <mat-icon>add</mat-icon> Add / Revise Rates
             </button>
           }
         </div>
       </div>
+
+      @if (importErrors().length) {
+        <div class="import-errors">
+          <div class="import-errors-head">
+            <mat-icon>warning_amber</mat-icon>
+            <span>{{ importErrors().length }} row(s) were skipped during import</span>
+            <button mat-icon-button (click)="importErrors.set([])"><mat-icon>close</mat-icon></button>
+          </div>
+          <ul>@for (e of importErrors(); track e) { <li>{{ e }}</li> }</ul>
+        </div>
+      }
 
       <div class="filter-row">
         <button class="filter-chip" [class.active]="view() === 'rates'" (click)="view.set('rates')">Rates ({{ cards().length }})</button>
@@ -245,6 +272,12 @@ const TERM_LABELS: Record<string, string> = {
     .action-created { background:#dcfce7; color:#166534; }
     .action-updated { background:#f3f2ed; color:var(--text-1); }
     .action-deleted { background:#fee2e2; color:#991b1b; }
+    .import-errors { background:#fff7ed; border:1px solid #fed7aa; border-radius:10px; padding:12px 16px; margin-bottom:16px; }
+    .import-errors-head { display:flex; align-items:center; gap:8px; font-weight:600; color:#9a3412; font-size:13px; }
+    .import-errors-head mat-icon { color:#ea580c; }
+    .import-errors-head button { margin-left:auto; }
+    .import-errors ul { margin:8px 0 0; padding-left:34px; }
+    .import-errors li { font-size:12.5px; color:#7c2d12; margin:2px 0; }
     @media (max-width: 600px) {
       .mat-column-code, .mat-column-moq, .mat-column-mrp, .mat-column-lead, .mat-column-who { display:none; }
       .search-field { width:100%; }
@@ -255,6 +288,8 @@ export class RateCardListComponent implements OnInit {
   private http = inject(HttpClient);
   private dialog = inject(MatDialog);
   private notify = inject(NotificationService);
+  private bulk = inject(BulkImportService);
+  private exportService = inject(ExportService);
   readonly auth = inject(AuthService);
 
   readonly cardColumns = ['code', 'product', 'vendor', 'uom', 'moq', 'mrp', 'net', 'gross', 'lead', 'actions'];
@@ -264,6 +299,8 @@ export class RateCardListComponent implements OnInit {
   view = signal<'rates' | 'log'>('rates');
   cards = signal<RateCard[]>([]);
   loading = signal(true);
+  uploading = signal(false);
+  importErrors = signal<string[]>([]);
   search = signal('');
 
   log = signal<LogEntry[]>([]);
@@ -276,7 +313,7 @@ export class RateCardListComponent implements OnInit {
     const q = this.search().toLowerCase().trim();
     if (!q) return this.cards();
     return this.cards().filter(c =>
-      [c.vendor?.name, c.vendor?.global_vendor_code, c.product?.name, c.product?.code]
+      [c.vendor?.name, c.vendor?.global_vendor_code, c.vendor?.entity_code, c.product?.name, c.product?.code, c.product?.entity_code]
         .some(s => (s ?? '').toLowerCase().includes(q)));
   });
 
@@ -331,8 +368,40 @@ export class RateCardListComponent implements OnInit {
   }
 
   openForm(card?: RateCard) {
-    this.dialog.open(RateCardFormDialogComponent, { width: '600px', maxWidth: '94vw', data: { card: card ?? null } })
+    this.dialog.open(RateCardFormDialogComponent, { width: '900px', maxWidth: '96vw', data: { card: card ?? null } })
       .afterClosed().subscribe(saved => { if (saved) this.load(); });
+  }
+
+  downloadTemplate() {
+    this.bulk.downloadTemplate('rate-cards/template', 'rate-card-import-template.xlsx').subscribe({
+      next: blob => this.bulk.saveBlob(blob, 'rate-card-import-template.xlsx'),
+      error: () => this.notify.error('Could not download the template.'),
+    });
+  }
+
+  onFileSelected(event: Event) {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    this.uploading.set(true);
+    this.importErrors.set([]);
+    this.bulk.import('rate-cards/import', file).subscribe({
+      next: res => {
+        this.uploading.set(false);
+        this.notify.success(res.message);
+        this.importErrors.set(res.errors ?? []);
+        this.load();
+      },
+      error: err => {
+        this.uploading.set(false);
+        this.notify.error(err.error?.message ?? 'Import failed.');
+      },
+    });
+    input.value = '';
+  }
+
+  exportData() {
+    this.exportService.export('rate-cards/export');
   }
 
   remove(card: RateCard) {

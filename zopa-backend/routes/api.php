@@ -242,6 +242,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::apiResource('categories', CategoryController::class);
         // Bulk upload routes before apiResource so /template & /import aren't
         // captured by the {product} wildcard.
+        Route::get('products/next-code', [ProductController::class, 'nextCode']);
         Route::get('products/export', [ProductController::class, 'export']);
         Route::get('products/template', [ProductController::class, 'template']);
         Route::post('products/import', [ProductController::class, 'import']);
@@ -250,6 +251,10 @@ Route::middleware('auth:sanctum')->group(function () {
 
         // Rate cards: a vendor's agreed rate per product, with a change log
         Route::get('rate-cards/log', [RateCardController::class, 'log']);
+        Route::get('rate-cards/template', [RateCardController::class, 'template']);
+        Route::get('rate-cards/export', [RateCardController::class, 'export']);
+        Route::post('rate-cards/import', [RateCardController::class, 'import']);
+        Route::post('rate-cards/batch', [RateCardController::class, 'batchUpsert']);
         Route::apiResource('rate-cards', RateCardController::class)->except(['show']);
 
         // Cost Centers & Budget

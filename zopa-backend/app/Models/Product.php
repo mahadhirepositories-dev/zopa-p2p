@@ -8,7 +8,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 class Product extends Model
 {
     protected $fillable = [
-        'tenant_id', 'code', 'name', 'description', 'category_id', 'subcategory_id',
+        'tenant_id', 'code', 'entity_code', 'name', 'description', 'category_id', 'subcategory_id',
         'unit', 'net_rate', 'gst_rate', 'hsn_code', 'warranty_months', 'is_active',
         'mrp', 'sale_price',
     ];

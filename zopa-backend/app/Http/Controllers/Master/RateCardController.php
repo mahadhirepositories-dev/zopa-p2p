@@ -2,7 +2,10 @@
 
 namespace App\Http\Controllers\Master;
 
+use App\Exports\GenericExport;
+use App\Exports\RateCardTemplateExport;
 use App\Http\Controllers\Controller;
+use App\Imports\RateCardsImport;
 use App\Models\ActivityLog;
 use App\Models\Product;
 use App\Models\RateCard;
@@ -12,6 +15,8 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
+use Maatwebsite\Excel\Facades\Excel;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 /**
  * Per-organisation vendor terms for products (unit, MOQ, MRP, net rate, lead time).
@@ -23,7 +28,7 @@ class RateCardController extends Controller
     use AuthorizesRoles;
 
     private const TERM_RULES = [
-        'uom'            => 'required|string|max:20',
+        'uom'            => 'nullable|string|max:20',
         'moq'            => 'nullable|numeric|gt:0|max:999999999999',
         'mrp'            => 'nullable|numeric|gt:0|max:9999999999999',
         'net_rate'       => 'required|numeric|gt:0|max:9999999999999',
@@ -39,7 +44,7 @@ class RateCardController extends Controller
         );
 
         $query = RateCard::where('tenant_id', app('currentTenant')->id)
-            ->with(['vendor:id,name,global_vendor_code', 'product:id,code,name,unit,net_rate,gst_rate', 'updater:id,name']);
+            ->with(['vendor:id,name,global_vendor_code,entity_code', 'product:id,code,entity_code,name,unit,net_rate,gst_rate', 'updater:id,name']);
 
         foreach (['vendor_id', 'product_id'] as $filter) {
             if ($request->filled($filter)) {
@@ -63,7 +68,10 @@ class RateCardController extends Controller
         ], [
             'product_id.unique' => 'This vendor already has a rate card for this product. Edit that one instead.',
         ]);
-        $this->assertWithinMrp(Product::findOrFail($data['product_id']), $data);
+        $product = Product::findOrFail($data['product_id']);
+        $this->assertWithinMrp($product, $data);
+        // UOM is locked to the Product Master unit and cannot be overridden on rate cards.
+        $data['uom'] = $product->unit ?: 'Nos';
 
         $card = DB::transaction(function () use ($data, $tenantId) {
             $card = RateCard::create([...$data, 'tenant_id' => $tenantId, 'updated_by' => auth()->id()]);
@@ -71,7 +79,7 @@ class RateCardController extends Controller
             return $card;
         });
 
-        return response()->json($card->load(['vendor:id,name', 'product:id,code,name', 'updater:id,name']), 201);
+        return response()->json($card->load(['vendor:id,name', 'product:id,code,entity_code,name,unit', 'updater:id,name']), 201);
     }
 
     public function update(Request $request, RateCard $rateCard): JsonResponse
@@ -80,7 +88,9 @@ class RateCardController extends Controller
         $this->authorizeRateCard($rateCard);
 
         $data = $request->validate(self::TERM_RULES);
+        $rateCard->loadMissing('product');
         $this->assertWithinMrp($rateCard->product, $data);
+        $data['uom'] = $rateCard->product?->unit ?: ($rateCard->uom ?: 'Nos');
 
         DB::transaction(function () use ($rateCard, $data) {
             $before = $rateCard->only(RateCard::TERMS);
@@ -92,7 +102,164 @@ class RateCardController extends Controller
             }
         });
 
-        return response()->json($rateCard->fresh(['vendor:id,name', 'product:id,code,name', 'updater:id,name']));
+        return response()->json($rateCard->fresh(['vendor:id,name', 'product:id,code,entity_code,name,unit', 'updater:id,name']));
+    }
+
+    /**
+     * Product-first batch create / price-revision across multiple unique vendors.
+     */
+    public function batchUpsert(Request $request): JsonResponse
+    {
+        abort_unless(
+            $this->can('rate_cards', 'create') || $this->can('rate_cards', 'edit'),
+            403, 'Your role does not permit managing rate cards.'
+        );
+
+        $tenantId = app('currentTenant')->id;
+        $data = $request->validate([
+            'product_id'            => ['required', 'integer', Rule::exists('products', 'id')->where('tenant_id', $tenantId)],
+            'rows'                  => 'required|array|min:1',
+            'rows.*.vendor_id'      => ['required', 'integer', 'distinct', Rule::exists('vendors', 'id')->where('tenant_id', $tenantId)],
+            'rows.*.moq'            => 'nullable|numeric|gt:0|max:999999999999',
+            'rows.*.mrp'            => 'nullable|numeric|gt:0|max:9999999999999',
+            'rows.*.net_rate'       => 'required|numeric|gt:0|max:9999999999999',
+            'rows.*.lead_time_days' => 'nullable|integer|min:0|max:3650',
+        ], [
+            'rows.*.vendor_id.distinct' => 'Each vendor can appear only once for a product.',
+        ]);
+
+        $product = Product::findOrFail($data['product_id']);
+        $lockedUom = $product->unit ?: 'Nos';
+
+        foreach ($data['rows'] as $i => $row) {
+            if (!empty($row['mrp'])) {
+                $gross = round((float) $row['net_rate'] * (1 + (float) $product->gst_rate / 100), 2);
+                if ($gross > round((float) $row['mrp'], 2)) {
+                    throw ValidationException::withMessages(["rows.{$i}.mrp" => sprintf(
+                        'Row %d: gross price %s exceeds MRP %s.',
+                        $i + 1,
+                        number_format($gross, 2),
+                        number_format((float) $row['mrp'], 2)
+                    )]);
+                }
+            }
+        }
+
+        $created = 0;
+        $updated = 0;
+        $savedCards = [];
+
+        DB::transaction(function () use ($data, $tenantId, $product, $lockedUom, &$created, &$updated, &$savedCards) {
+            foreach ($data['rows'] as $row) {
+                $existing = RateCard::where('tenant_id', $tenantId)
+                    ->where('product_id', $product->id)
+                    ->where('vendor_id', $row['vendor_id'])
+                    ->first();
+
+                $terms = [
+                    'uom'            => $lockedUom,
+                    'moq'            => isset($row['moq']) && $row['moq'] !== '' ? (float) $row['moq'] : null,
+                    'mrp'            => isset($row['mrp']) && $row['mrp'] !== '' ? (float) $row['mrp'] : null,
+                    'net_rate'       => (float) $row['net_rate'],
+                    'lead_time_days' => isset($row['lead_time_days']) && $row['lead_time_days'] !== '' ? (int) $row['lead_time_days'] : null,
+                ];
+
+                if ($existing) {
+                    $this->requirePermission('rate_cards', 'edit');
+                    $before = $existing->only(RateCard::TERMS);
+                    $existing->fill($terms);
+                    if ($existing->isDirty(RateCard::TERMS)) {
+                        $changes = $this->diff($before, $existing, onlyDirty: true);
+                        $existing->fill(['updated_by' => auth()->id()])->save();
+                        $this->logChange($existing, 'updated', $changes);
+                        $updated++;
+                    }
+                    $savedCards[] = $existing;
+                } else {
+                    $this->requirePermission('rate_cards', 'create');
+                    $card = RateCard::create([
+                        ...$terms,
+                        'tenant_id'  => $tenantId,
+                        'vendor_id'  => (int) $row['vendor_id'],
+                        'product_id' => $product->id,
+                        'updated_by' => auth()->id(),
+                    ]);
+                    $this->logChange($card, 'created', $this->diff([], $card));
+                    $created++;
+                    $savedCards[] = $card;
+                }
+            }
+        });
+
+        return response()->json([
+            'created' => $created,
+            'updated' => $updated,
+            'message' => "Saved rate cards ({$created} added, {$updated} revised).",
+            'cards'   => collect($savedCards)->map->fresh(['vendor:id,name,global_vendor_code', 'product:id,code,entity_code,name,unit,gst_rate', 'updater:id,name']),
+        ]);
+    }
+
+    public function export(): BinaryFileResponse
+    {
+        $this->requirePermission('rate_cards', 'view');
+        $tenantId = app('currentTenant')->id;
+
+        $data = RateCard::where('tenant_id', $tenantId)
+            ->with(['vendor:id,name,global_vendor_code', 'product:id,code,name,unit,gst_rate'])
+            ->latest('updated_at')
+            ->get()
+            ->map(function ($c) {
+                $gst = (float) ($c->product?->gst_rate ?? 0);
+                $gross = round((float) $c->net_rate * (1 + $gst / 100), 2);
+                return [
+                    'Product Code'      => $c->product?->code ?? '',
+                    'Product Name'      => $c->product?->name ?? '',
+                    'Vendor Code'       => $c->vendor?->global_vendor_code ?? '',
+                    'Vendor Name'       => $c->vendor?->name ?? '',
+                    'UOM'               => $c->uom ?? $c->product?->unit ?? '',
+                    'MOQ'               => $c->moq !== null ? (float) $c->moq : '',
+                    'MRP'               => $c->mrp !== null ? (float) $c->mrp : '',
+                    'Net Price'         => (float) $c->net_rate,
+                    'Gross Price'       => $gross,
+                    'Lead Time (Days)'  => $c->lead_time_days !== null ? (int) $c->lead_time_days : '',
+                ];
+            });
+
+        return Excel::download(
+            new GenericExport($data, ['Product Code', 'Product Name', 'Vendor Code', 'Vendor Name', 'UOM', 'MOQ', 'MRP', 'Net Price', 'Gross Price', 'Lead Time (Days)']),
+            'rate-cards.xlsx'
+        );
+    }
+
+    public function template(): BinaryFileResponse
+    {
+        $this->requirePermission('rate_cards', 'view');
+        return Excel::download(
+            new RateCardTemplateExport(app('currentTenant')->id),
+            'rate-card-import-template.xlsx'
+        );
+    }
+
+    public function import(Request $request): JsonResponse
+    {
+        abort_unless(
+            $this->can('rate_cards', 'create') || $this->can('rate_cards', 'edit'),
+            403, 'Your role does not permit importing rate cards.'
+        );
+        $request->validate(['file' => 'required|file|mimes:xlsx,xls,csv|max:5120']);
+
+        $import = new RateCardsImport(app('currentTenant')->id);
+        Excel::import($import, $request->file('file'));
+
+        return response()->json([
+            'created'   => $import->created,
+            'updated'   => $import->updated,
+            'unchanged' => $import->unchanged,
+            'skipped'   => count($import->errors),
+            'errors'    => $import->errors,
+            'message'   => "Imported {$import->created} new, {$import->updated} revised rate card(s)."
+                . (count($import->errors) ? ' ' . count($import->errors) . ' row(s) skipped — see details.' : ''),
+        ]);
     }
 
     public function destroy(RateCard $rateCard): JsonResponse
@@ -156,8 +323,7 @@ class RateCardController extends Controller
         }
     }
 
-    /** Old and new value of each term that changed (or, for a new card, is set). */
-    private function diff(array $before, RateCard $card, bool $onlyDirty = false): array
+    public static function computeDiff(array $before, RateCard $card, bool $onlyDirty = false): array
     {
         $changes = [];
         foreach (RateCard::TERMS as $field) {
@@ -171,6 +337,12 @@ class RateCardController extends Controller
         return $changes;
     }
 
+    /** Old and new value of each term that changed (or, for a new card, is set). */
+    private function diff(array $before, RateCard $card, bool $onlyDirty = false): array
+    {
+        return self::computeDiff($before, $card, $onlyDirty);
+    }
+
     private static function logValue(string $field, $value): string|int|float|null
     {
         return match (true) {
@@ -181,12 +353,7 @@ class RateCardController extends Controller
         };
     }
 
-    /**
-     * Written directly rather than through ActivityLogService, which swallows
-     * failures: a rate card change must not save without its log entry.
-     * Names are copied in so an entry stays readable after its card is deleted.
-     */
-    private function logChange(RateCard $card, string $action, array $changes): void
+    public static function recordChangeLog(RateCard $card, string $action, array $changes): void
     {
         $card->loadMissing(['vendor:id,name', 'product:id,code,name']);
 
@@ -206,5 +373,15 @@ class RateCardController extends Controller
                 'changes'      => $changes,
             ],
         ]);
+    }
+
+    /**
+     * Written directly rather than through ActivityLogService, which swallows
+     * failures: a rate card change must not save without its log entry.
+     * Names are copied in so an entry stays readable after its card is deleted.
+     */
+    private function logChange(RateCard $card, string $action, array $changes): void
+    {
+        self::recordChangeLog($card, $action, $changes);
     }
 }

@@ -66,7 +66,8 @@ class ProductsImport implements ToCollection, WithHeadingRow
                 continue; // blank line — ignore silently
             }
 
-            $code = trim((string) ($row['product_code'] ?? $row['code'] ?? ''));
+            $code = trim((string) ($row['global_product_code'] ?? $row['product_code'] ?? $row['code'] ?? ''));
+            $entityCode = trim((string) ($row['client_product_code'] ?? $row['entity_code'] ?? '')) ?: null;
             $unit    = trim((string) ($row['unit'] ?? ''));
             $netRate = $row['net_rate'] ?? null;
             $gstRate = $row['gst_rate'] ?? null;
@@ -106,15 +107,15 @@ class ProductsImport implements ToCollection, WithHeadingRow
                 continue;
             }
 
-            // Auto-generate code if empty
+            // Auto-generate code if empty by continuing existing prefix + serial sequence
             if ($code === '') {
-                $prefix = !empty($tenant?->product_prefix) ? $tenant->product_prefix : 'PRD-';
-                $series = $tenant?->product_series ?? 1;
-                do {
-                    $code = $prefix . str_pad($series++, 4, '0', STR_PAD_LEFT);
-                } while (in_array(mb_strtolower($code), $this->existingCodes, true) || in_array(mb_strtolower($code), $this->seenCodesInImport, true));
+                $resolved = \App\Http\Controllers\Master\ProductController::resolveNextCode(
+                    $tenant,
+                    $this->seenCodesInImport
+                );
+                $code = $resolved['code'];
                 if ($tenant) {
-                    $tenant->increment('product_series', $series - ($tenant->product_series ?? 1));
+                    $tenant->update(['product_series' => $resolved['next_series']]);
                 }
                 $this->seenCodesInImport[] = mb_strtolower($code);
             }
@@ -131,6 +132,7 @@ class ProductsImport implements ToCollection, WithHeadingRow
                 'hsn_code'        => trim((string) ($row['hsn_code'] ?? '')) ?: null,
                 'warranty_months' => is_numeric($row['warranty_months'] ?? null) ? (int) $row['warranty_months'] : 0,
                 'code'            => $code,
+                'entity_code'     => $entityCode,
                 'is_active'       => true,
             ]);
 

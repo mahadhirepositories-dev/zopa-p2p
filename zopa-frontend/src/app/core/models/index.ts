@@ -144,6 +144,7 @@ export interface VendorAddress {
 export interface Product {
   id: number;
   code?: string;
+  entity_code?: string | null;
   name: string;
   description?: string | null;
   unit: string;

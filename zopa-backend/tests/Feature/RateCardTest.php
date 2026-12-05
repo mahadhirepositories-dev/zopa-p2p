@@ -2,11 +2,15 @@
 
 namespace Tests\Feature;
 
+use App\Exports\RateCardTemplateExport;
+use App\Imports\RateCardsImport;
 use App\Models\{CostCenter, Product, PurchaseOrder, RateCard, Tenant, User, Vendor};
 use Database\Seeders\TestDataSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Laravel\Sanctum\Sanctum;
+use Maatwebsite\Excel\Excel as ExcelFormat;
+use Maatwebsite\Excel\Facades\Excel;
 use Tests\TestCase;
 
 /**
@@ -245,13 +249,17 @@ class RateCardTest extends TestCase
 
     public function test_each_changed_term_is_logged_with_old_and_new_values(): void
     {
+        $this->product->update(['unit' => 'Box']);
         $terms = ['vendor_id' => $this->vendor->id, 'product_id' => $this->product->id,
-            'uom' => 'Box', 'moq' => 10, 'mrp' => 120, 'net_rate' => 80, 'lead_time_days' => 7];
+            'uom' => 'Kg', 'moq' => 10, 'mrp' => 120, 'net_rate' => 80, 'lead_time_days' => 7];
         $id = $this->actingIn('cbuyer@acmetest.com')->postJson('/api/rate-cards', $terms)->assertStatus(201)->json('id');
+        // UOM is locked to the Product Master's unit (Box), even if caller sends Kg.
+        $this->assertSame('Box', RateCard::find($id)->uom);
 
         $this->actingIn('cbuyer@acmetest.com')->putJson("/api/rate-cards/{$id}", [
-            'uom' => 'Box', 'moq' => 12, 'mrp' => 120, 'net_rate' => 80, 'lead_time_days' => null,
+            'uom' => 'Ltr', 'moq' => 12, 'mrp' => 120, 'net_rate' => 80, 'lead_time_days' => null,
         ])->assertOk();
+        $this->assertSame('Box', RateCard::find($id)->uom);
 
         $log = $this->actingIn('cbuyer@acmetest.com')->getJson('/api/rate-cards/log')->json('data');
         $this->assertEquals([
@@ -319,5 +327,78 @@ class RateCardTest extends TestCase
         $this->actingIn('cbuyer@acmetest.com')
             ->postJson('/api/purchase-orders', $this->poPayload([['product_id' => $this->product->id, 'net_rate' => 100, 'qty' => 1]], $this->otherVendor))
             ->assertStatus(201);
+    }
+
+    public function test_batch_upsert_by_product_supports_multiple_unique_vendors_and_price_revision(): void
+    {
+        // Duplicate vendor in the same product batch must be rejected.
+        $this->actingIn('cbuyer@acmetest.com')->postJson('/api/rate-cards/batch', [
+            'product_id' => $this->product->id,
+            'rows' => [
+                ['vendor_id' => $this->vendor->id, 'net_rate' => 80],
+                ['vendor_id' => $this->vendor->id, 'net_rate' => 82],
+            ],
+        ])->assertStatus(422);
+
+        // Create two vendor rates for one product in one call.
+        $this->actingIn('cbuyer@acmetest.com')->postJson('/api/rate-cards/batch', [
+            'product_id' => $this->product->id,
+            'rows' => [
+                ['vendor_id' => $this->vendor->id, 'net_rate' => 80, 'moq' => 5],
+                ['vendor_id' => $this->otherVendor->id, 'net_rate' => 92, 'lead_time_days' => 4],
+            ],
+        ])->assertOk()->assertJsonPath('created', 2)->assertJsonPath('updated', 0);
+
+        // Revise the first vendor's rate while leaving the second unchanged.
+        $this->actingIn('cbuyer@acmetest.com')->postJson('/api/rate-cards/batch', [
+            'product_id' => $this->product->id,
+            'rows' => [
+                ['vendor_id' => $this->vendor->id, 'net_rate' => 84.5, 'moq' => 5],
+                ['vendor_id' => $this->otherVendor->id, 'net_rate' => 92, 'lead_time_days' => 4],
+            ],
+        ])->assertOk()->assertJsonPath('created', 0)->assertJsonPath('updated', 1);
+
+        $log = $this->actingIn('cbuyer@acmetest.com')
+            ->getJson("/api/rate-cards/log?vendor_id={$this->vendor->id}&product_id={$this->product->id}")
+            ->assertOk()->json('data');
+        $this->assertSame(['updated', 'created'], array_column($log, 'action'));
+        $this->assertEquals(['old' => 80, 'new' => 84.5], $log[0]['meta']['changes']['net_rate']);
+    }
+
+    public function test_rate_card_template_and_excel_import_create_revise_and_log(): void
+    {
+        $this->product->update(['code' => 'PRD-TEST-1']);
+        $raw = Excel::raw(new RateCardTemplateExport($this->acme->id), ExcelFormat::XLSX);
+        $this->assertNotEmpty($raw);
+
+        Sanctum::actingAs(User::where('email', 'cbuyer@acmetest.com')->firstOrFail());
+
+        // First import creates two cards and rejects bad row.
+        $import = new RateCardsImport($this->acme->id);
+        $import->collection(collect([
+            ['product_code' => $this->product->code, 'vendor_name' => $this->vendor->name, 'net_price' => 75, 'mrp' => 100, 'moq' => 2, 'lead_time_days' => 5],
+            ['product_name' => $this->product->name, 'vendor_name' => $this->otherVendor->name, 'net_price' => 88, 'mrp' => 110],
+            ['product_code' => 'MISSING-999', 'vendor_name' => $this->vendor->name, 'net_price' => 50],
+        ]));
+
+        $this->assertSame(2, $import->created);
+        $this->assertSame(0, $import->updated);
+        $this->assertCount(1, $import->errors);
+
+        $card = RateCard::where('tenant_id', $this->acme->id)
+            ->where('vendor_id', $this->vendor->id)
+            ->where('product_id', $this->product->id)
+            ->firstOrFail();
+        $this->assertSame($this->product->unit, $card->uom);
+        $this->assertSame('75.00', $card->net_rate);
+
+        // Second import revises the price and logs the change.
+        $revise = new RateCardsImport($this->acme->id);
+        $revise->collection(collect([
+            ['product_code' => $this->product->code, 'vendor_name' => $this->vendor->name, 'net_price' => 79, 'mrp' => 100, 'moq' => 2, 'lead_time_days' => 5],
+        ]));
+        $this->assertSame(0, $revise->created);
+        $this->assertSame(1, $revise->updated);
+        $this->assertSame('79.00', $card->fresh()->net_rate);
     }
 }
