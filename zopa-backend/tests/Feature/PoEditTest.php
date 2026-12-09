@@ -197,6 +197,51 @@ class PoEditTest extends TestCase
         $this->assertEquals(36.0, (float) PurchaseOrder::find($created['id'])->tax_amount);
     }
 
+    /** The PO list export carries the lifecycle dates (PR, submission, approved, release,
+     *  delivery) as IST dates; submission is the LATEST 'submitted' log entry. */
+    public function test_export_includes_lifecycle_dates_in_ist(): void
+    {
+        $cadmin = User::where('email', 'cadmin@acmetest.com')->firstOrFail();
+        $pr = \App\Models\PurchaseRequisition::create([
+            'tenant_id' => $this->acme->id, 'cost_center_id' => $this->ccId,
+            'pr_ref' => 'PR-X-' . uniqid(), 'pr_number' => 'ACME-PR-2026-0002',
+            'title' => 'Src', 'estimated_amount' => 1000, 'priority' => 'normal',
+            'status' => 'converted', 'requested_by' => $cadmin->id,
+        ]);
+        $pr->forceFill(['created_at' => '2026-06-30 20:00:00'])->save();   // 01 Jul in IST
+
+        $po = $this->draftPo();
+        $po->forceFill([
+            'pr_id' => $pr->id, 'status' => 'delivered', 'po_number' => 'ACME-PO-2026-0007',
+            'approved_at' => '2026-07-01 20:00:00',   // 02 Jul in IST
+            'released_at' => '2026-07-03 05:00:00',
+            'delivered_at' => '2026-07-05 05:00:00',
+        ])->save();
+
+        // Submitted twice (reset + resubmit) — the later one must win.
+        foreach (['2026-06-30 10:00:00', '2026-07-01 19:00:00'] as $at) {   // later one = 02 Jul 00:30 IST
+            \Illuminate\Support\Facades\DB::table('activity_logs')->insert([
+                'tenant_id' => $this->acme->id, 'entity_type' => 'PO', 'entity_id' => $po->id,
+                'user_id' => $cadmin->id, 'action' => 'submitted', 'created_at' => $at,
+            ]);
+        }
+
+        \Maatwebsite\Excel\Facades\Excel::fake();
+        Sanctum::actingAs($cadmin);
+        $this->withHeaders(['X-Tenant-ID' => (string) $this->acme->id])
+            ->get('/api/purchase-orders/export')->assertOk();
+
+        \Maatwebsite\Excel\Facades\Excel::assertDownloaded('purchase_orders.xlsx', function ($export) use ($po) {
+            $row = $export->collection()->firstWhere('PO Number', 'ACME-PO-2026-0007');
+            return $row !== null
+                && $row['PR Date'] === '2026-07-01'
+                && $row['PO Submission Date'] === '2026-07-02'
+                && $row['Approved Date'] === '2026-07-02'
+                && $row['Release Date'] === '2026-07-03'
+                && $row['Delivery Date'] === '2026-07-05';
+        });
+    }
+
     /** The PO PDF renders rich HTML terms (from the WYSIWYG editor) without error,
      *  preserving inline formatting and lists via the paginating row-per-line table. */
     public function test_pdf_renders_rich_html_terms(): void

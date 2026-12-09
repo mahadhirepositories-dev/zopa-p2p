@@ -91,7 +91,7 @@ class PurchaseOrderController extends Controller
     public function export(Request $request)
     {
         $tenant = app('currentTenant');
-        $query = PurchaseOrder::with(['vendor', 'costCenter', 'creator'])
+        $query = PurchaseOrder::with(['vendor', 'costCenter', 'creator', 'pr', 'prs'])
             ->where('tenant_id', $tenant->id);
 
         if ($request->filled('status')) {
@@ -107,18 +107,43 @@ class PurchaseOrderController extends Controller
             $query->where('cost_center_id', $request->cost_center_id);
         }
 
-        $data = $query->latest()->get()->map(fn($po) => [
-            'PO Number' => $po->po_number ?? 'Draft',
-            'Vendor' => optional($po->vendor)->name,
-            'Cost Center' => optional($po->costCenter)->name,
-            'Grand Total' => $po->grand_total,
-            'Status' => ucfirst($po->status),
-            'Created By' => optional($po->creator)->name,
-            'Created At' => $po->created_at->format('Y-m-d'),
-        ]);
+        $pos = $query->latest()->get();
+
+        // No submitted_at column exists (po_date is overwritten at approval), so take the
+        // latest 'submitted' activity entry per PO — latest, so a reset + resubmit shows the
+        // submission that led to the current approval. One grouped query, not one per row.
+        $submittedAt = \App\Models\ActivityLog::where('entity_type', 'PO')
+            ->where('action', 'submitted')
+            ->whereIn('entity_id', $pos->pluck('id'))
+            ->groupBy('entity_id')
+            ->selectRaw('entity_id, MAX(created_at) as at')
+            ->pluck('at', 'entity_id');
+
+        // Timestamps are stored in UTC; show IST dates (a UTC date is a day off late at night).
+        $ist = fn($ts) => $ts ? \Carbon\Carbon::parse($ts)->timezone('Asia/Kolkata')->format('Y-m-d') : null;
+
+        $data = $pos->map(function ($po) use ($submittedAt, $ist) {
+            // A PO can be built from several PRs (po_prs pivot); fall back to the single pr_id link.
+            $prs = $po->prs->isNotEmpty() ? $po->prs : collect([$po->pr])->filter();
+
+            return [
+                'PO Number' => $po->po_number ?? 'Draft',
+                'Vendor' => optional($po->vendor)->name,
+                'Cost Center' => optional($po->costCenter)->name,
+                'Grand Total' => $po->grand_total,
+                'Status' => ucfirst($po->status),
+                'Created By' => optional($po->creator)->name,
+                'Created At' => $po->created_at->format('Y-m-d'),
+                'PR Date' => $prs->map(fn($pr) => $ist($pr->created_at))->unique()->implode(', ') ?: null,
+                'PO Submission Date' => $ist($submittedAt[$po->id] ?? null),
+                'Approved Date' => $ist($po->approved_at),
+                'Release Date' => $ist($po->released_at),
+                'Delivery Date' => $ist($po->delivered_at),
+            ];
+        });
 
         return \Maatwebsite\Excel\Facades\Excel::download(
-            new \App\Exports\GenericExport($data, ['PO Number', 'Vendor', 'Cost Center', 'Grand Total', 'Status', 'Created By', 'Created At']),
+            new \App\Exports\GenericExport($data, ['PO Number', 'Vendor', 'Cost Center', 'Grand Total', 'Status', 'Created By', 'Created At', 'PR Date', 'PO Submission Date', 'Approved Date', 'Release Date', 'Delivery Date']),
             'purchase_orders.xlsx'
         );
     }
